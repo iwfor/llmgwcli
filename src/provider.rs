@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
 use clap::ValueEnum;
+use jiff::civil::Date;
+use jiff::{Timestamp, fmt::rfc2822};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -104,7 +105,7 @@ pub fn list_models(cfg: &ProviderConfig, api_key: &str, cache: &GatewayCache) ->
 }
 
 /// Usage from `start` (inclusive) to `end` (exclusive), in UTC.
-pub fn usage(cfg: &ProviderConfig, api_key: &str, start: NaiveDate, end: NaiveDate, cache: &GatewayCache) -> Result<Usage> {
+pub fn usage(cfg: &ProviderConfig, api_key: &str, start: Date, end: Date, cache: &GatewayCache) -> Result<Usage> {
     match cfg.kind {
         ProviderKind::Litellm => litellm_usage(cfg.base_url.trim_end_matches('/'), api_key, start, end),
         ProviderKind::Fireworks => fireworks_usage(cfg, api_key, start, end, cache),
@@ -148,7 +149,7 @@ fn get_json(url: &str, api_key: &str, query: &[(&str, &str)]) -> Result<Value> {
         if response.status() != StatusCode::TOO_MANY_REQUESTS {
             break response;
         }
-        let wait = retry_delay(retries, response.headers(), Utc::now())
+        let wait = retry_delay(retries, response.headers(), Timestamp::now())
             .with_context(|| format!("GET {shown}: rate limited (429)"))?;
         eprintln!(
             "rate limited (429) by {}; waiting {}s (retry {}/{MAX_RETRIES})",
@@ -170,7 +171,7 @@ fn get_json(url: &str, api_key: &str, query: &[(&str, &str)]) -> Result<Value> {
 /// Uses the service's Retry-After (seconds or HTTP date) or retry-after-ms,
 /// else backs off 1s, 2s, 4s... Errors if the wait is over `MAX_WAIT` or
 /// the retries are used up.
-fn retry_delay(retries: u32, headers: &HeaderMap, now: DateTime<Utc>) -> Result<Duration> {
+fn retry_delay(retries: u32, headers: &HeaderMap, now: Timestamp) -> Result<Duration> {
     let secs = requested_wait_secs(headers, now).unwrap_or_else(|| f64::from(1u32 << retries.min(16)));
     if secs > MAX_WAIT.as_secs_f64() {
         return Err(RateLimitError(format!(
@@ -187,15 +188,15 @@ fn retry_delay(retries: u32, headers: &HeaderMap, now: DateTime<Utc>) -> Result<
 }
 
 /// The wait the service asked for, in seconds, if it gave a usable one.
-fn requested_wait_secs(headers: &HeaderMap, now: DateTime<Utc>) -> Option<f64> {
+fn requested_wait_secs(headers: &HeaderMap, now: Timestamp) -> Option<f64> {
     let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
     let non_negative = |n: f64| (n.is_finite() && n >= 0.0).then_some(n);
     header("retry-after")
         .and_then(|v| match v.parse::<f64>() {
             Ok(secs) => non_negative(secs),
-            Err(_) => DateTime::parse_from_rfc2822(v)
+            Err(_) => rfc2822::parse(v)
                 .ok()
-                .map(|at| (at.with_timezone(&Utc) - now).num_milliseconds().max(0) as f64 / 1000.0),
+                .map(|at| at.timestamp().duration_since(now).as_millis().max(0) as f64 / 1000.0),
         })
         .or_else(|| header("retry-after-ms")?.parse::<f64>().ok().and_then(non_negative).map(|ms| ms / 1000.0))
 }
@@ -214,7 +215,7 @@ fn data_items(value: &Value) -> impl Iterator<Item = &Value> {
 /// /v1/models (no prices, not cached).
 fn litellm_models(base: &str, api_key: &str, cache: &GatewayCache) -> Result<Vec<Model>> {
     let url = format!("{base}/model/info");
-    match cache.get_or_fetch(&url, Utc::now(), || get_json(&url, api_key, &[])) {
+    match cache.get_or_fetch(&url, Timestamp::now(), || get_json(&url, api_key, &[])) {
         Ok(info) => Ok(parse_litellm_models(&info)),
         // Rate limiting is not a reason to try another endpoint.
         Err(e) if e.is::<RateLimitError>() => Err(e),
@@ -271,7 +272,7 @@ fn fireworks_priced_models(url: &str, api_key: &str, cache: &GatewayCache) -> Re
 /// The serverless models list (prices and display names), fetched at most
 /// once a day.
 fn fireworks_cached_pages(url: &str, api_key: &str, cache: &GatewayCache) -> Result<Vec<Value>> {
-    let pages = cache.get_or_fetch(url, Utc::now(), || Ok(Value::Array(fireworks_pages(url, api_key)?)))?;
+    let pages = cache.get_or_fetch(url, Timestamp::now(), || Ok(Value::Array(fireworks_pages(url, api_key)?)))?;
     Ok(pages.as_array().cloned().unwrap_or_default())
 }
 
@@ -346,7 +347,7 @@ fn parse_openai_models(
         .collect()
 }
 
-fn litellm_usage(base: &str, api_key: &str, start: NaiveDate, end: NaiveDate) -> Result<Usage> {
+fn litellm_usage(base: &str, api_key: &str, start: Date, end: Date) -> Result<Usage> {
     let (start, end) = (start.to_string(), end.to_string());
     let report = get_json(
         &format!("{base}/user/daily/activity"),
@@ -390,7 +391,7 @@ fn fireworks_api_root(base_url: &str) -> &str {
     root.trim_end_matches('/')
 }
 
-fn fireworks_usage(cfg: &ProviderConfig, api_key: &str, start: NaiveDate, end: NaiveDate, cache: &GatewayCache) -> Result<Usage> {
+fn fireworks_usage(cfg: &ProviderConfig, api_key: &str, start: Date, end: Date, cache: &GatewayCache) -> Result<Usage> {
     let account = cfg
         .account_id
         .as_deref()
@@ -795,14 +796,13 @@ mod tests {
             account_id: None,
             credential_store: crate::store::CredentialStore::File,
         };
-        let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let day = Date::new(2026, 10, 1).unwrap();
         let cache = GatewayCache::new(std::path::Path::new("/nonexistent"), "fw", false);
         let err = fireworks_usage(&cfg, "k", day, day, &cache).unwrap_err();
         assert!(err.to_string().contains("account id"));
     }
     // --- rate limiting ---
 
-    use chrono::{TimeZone, Utc};
     use reqwest::header::{HeaderMap, HeaderValue};
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
@@ -813,8 +813,8 @@ mod tests {
         map
     }
 
-    fn now() -> chrono::DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 19, 12, 0, 0).unwrap()
+    fn now() -> Timestamp {
+        "2026-10-19T12:00:00Z".parse().unwrap()
     }
 
     fn wait(retries: u32, pairs: &[(&'static str, &'static str)]) -> Result<Duration> {

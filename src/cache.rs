@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,7 +15,7 @@ use crate::store::write_private;
 use crate::verbose::{redact_str, vlog};
 
 /// How long a cached response is used before it is fetched again.
-const TTL: Duration = Duration::hours(24);
+const TTL: SignedDuration = SignedDuration::from_hours(24);
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -43,7 +43,7 @@ impl GatewayCache {
     /// The cached response for `url` if it is under 24 hours old, else the
     /// result of `fetch`, which is then cached. A cache that cannot be read or
     /// written is skipped, never an error.
-    pub fn get_or_fetch(&self, url: &str, now: DateTime<Utc>, fetch: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    pub fn get_or_fetch(&self, url: &str, now: Timestamp, fetch: impl FnOnce() -> Result<Value>) -> Result<Value> {
         let url = redact_str(url).to_string();
         if !self.refresh {
             if let Some(data) = self.read(&url, now) {
@@ -51,7 +51,7 @@ impl GatewayCache {
             }
         }
         let data = fetch()?;
-        if let Err(e) = self.write(&Entry { url, fetched_at: now.timestamp(), data: data.clone() }) {
+        if let Err(e) = self.write(&Entry { url, fetched_at: now.as_second(), data: data.clone() }) {
             vlog!("could not write {}: {e:#}", self.path.display());
         }
         Ok(data)
@@ -66,13 +66,13 @@ impl GatewayCache {
         }
     }
 
-    fn read(&self, url: &str, now: DateTime<Utc>) -> Option<Value> {
+    fn read(&self, url: &str, now: Timestamp) -> Option<Value> {
         let entry: Entry = serde_json::from_str(&fs::read_to_string(&self.path).ok()?).ok()?;
-        let age = Duration::seconds(now.timestamp() - entry.fetched_at);
+        let age = SignedDuration::from_secs(now.as_second() - entry.fetched_at);
         // An entry from the future means the clock moved; do not trust it.
-        let fresh = age >= Duration::zero() && age < TTL;
+        let fresh = age >= SignedDuration::ZERO && age < TTL;
         (entry.url == url && fresh).then(|| {
-            vlog!("using cached response for {url} (fetched {}s ago)", age.num_seconds());
+            vlog!("using cached response for {url} (fetched {}s ago)", age.as_secs());
             entry.data
         })
     }
@@ -101,7 +101,7 @@ mod tests {
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
 
-    use chrono::{DateTime, Duration, TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -109,8 +109,8 @@ mod tests {
 
     const URL: &str = "https://api.example.com/v1/models";
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-10-20T12:00:00Z".parse().unwrap()
     }
 
     fn cache(dir: &TempDir, refresh: bool) -> GatewayCache {
@@ -118,7 +118,7 @@ mod tests {
     }
 
     /// Fetches through `cache`, returning the value and how many real fetches ran.
-    fn fetch(cache: &GatewayCache, url: &str, now: DateTime<Utc>, value: Value) -> (Value, u32) {
+    fn fetch(cache: &GatewayCache, url: &str, now: Timestamp, value: Value) -> (Value, u32) {
         let calls = Cell::new(0);
         let got = cache
             .get_or_fetch(url, now, || {
@@ -134,7 +134,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let c = cache(&dir, false);
         assert_eq!(fetch(&c, URL, t0(), json!({"v": 1})), (json!({"v": 1}), 1));
-        assert_eq!(fetch(&c, URL, t0() + Duration::hours(1), json!({"v": 2})), (json!({"v": 1}), 0));
+        assert_eq!(fetch(&c, URL, t0() + SignedDuration::from_hours(1), json!({"v": 2})), (json!({"v": 1}), 0));
     }
 
     #[test]
@@ -142,11 +142,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let c = cache(&dir, false);
         fetch(&c, URL, t0(), json!(1));
-        let almost = t0() + Duration::hours(24) - Duration::seconds(1);
+        let almost = t0() + SignedDuration::from_hours(24) - SignedDuration::from_secs(1);
         assert_eq!(fetch(&c, URL, almost, json!(2)), (json!(1), 0));
-        assert_eq!(fetch(&c, URL, t0() + Duration::hours(24), json!(3)), (json!(3), 1));
+        assert_eq!(fetch(&c, URL, t0() + SignedDuration::from_hours(24), json!(3)), (json!(3), 1));
         // The refetch starts a new 24 hours.
-        assert_eq!(fetch(&c, URL, t0() + Duration::hours(30), json!(4)), (json!(3), 0));
+        assert_eq!(fetch(&c, URL, t0() + SignedDuration::from_hours(30), json!(4)), (json!(3), 0));
     }
 
     #[test]
@@ -187,7 +187,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let c = cache(&dir, false);
         fetch(&c, URL, t0(), json!(1));
-        let later = t0() + Duration::hours(25);
+        let later = t0() + SignedDuration::from_hours(25);
         assert!(c.get_or_fetch(URL, later, || anyhow::bail!("down")).is_err());
     }
 
@@ -204,7 +204,7 @@ mod tests {
     fn entries_from_the_future_count_as_a_miss() {
         let dir = TempDir::new().unwrap();
         let c = cache(&dir, false);
-        fetch(&c, URL, t0() + Duration::hours(2), json!(1));
+        fetch(&c, URL, t0() + SignedDuration::from_hours(2), json!(1));
         assert_eq!(fetch(&c, URL, t0(), json!(2)), (json!(2), 1));
     }
 

@@ -9,9 +9,11 @@ use std::path::PathBuf;
 use std::thread;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, Months, NaiveDate, Utc};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 
 use cache::GatewayCache;
 use provider::{Model, ProviderKind, Usage};
@@ -351,14 +353,14 @@ fn finish(failed: usize) -> Result<()> {
 }
 
 /// First day of this month and of next month (UTC).
-fn current_month() -> (NaiveDate, NaiveDate) {
-    month_window(Utc::now().date_naive())
+fn current_month() -> (Date, Date) {
+    month_window(Timestamp::now().to_zoned_datetime(TimeZone::UTC).date())
 }
 
 /// First day of the month containing `today`, and of the following month.
-fn month_window(today: NaiveDate) -> (NaiveDate, NaiveDate) {
-    let start = today.with_day0(0).expect("day 1 exists");
-    (start, start + Months::new(1))
+fn month_window(today: Date) -> (Date, Date) {
+    let start = today.first_of_month();
+    (start, start + 1.month())
 }
 
 /// Shows an unknown value as "-".
@@ -409,7 +411,7 @@ fn models_json(results: Vec<(&Target, Vec<Model>)>, filter: Option<&str>) -> ser
 }
 
 /// Unknown values are `null`.
-fn usage_json(results: &[(&Target, Usage)], start: NaiveDate, end: NaiveDate) -> serde_json::Value {
+fn usage_json(results: &[(&Target, Usage)], start: Date, end: Date) -> serde_json::Value {
     let usage: Vec<_> = results
         .iter()
         .map(|(t, u)| {
@@ -511,8 +513,8 @@ mod tests {
     use crate::provider::ModelUsage;
     use tempfile::TempDir;
 
-    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn date(y: i16, m: i8, d: i8) -> Date {
+        Date::new(y, m, d).unwrap()
     }
 
     fn target(name: &str) -> Target {

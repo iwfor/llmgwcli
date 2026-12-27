@@ -362,7 +362,7 @@ assert!(!totals.contains("llama-70b"), "{out}");
 let rows: Vec<Vec<&str>> = by_model.lines().skip(2).map(|l| l.split_whitespace().collect()).collect();
 assert_eq!(rows, [["lite", "llama-70b", "11.5000", "700", "350", "32"], ["lite", "mixtral", "0.8456", "300", "150", "10"]], "{out}");
     let request = mock.requests().pop().unwrap();
-    let month = chrono::Utc::now().format("%Y-%m-01").to_string();
+    let month = jiff::Timestamp::now().strftime("%Y-%m-01").to_string();
     assert!(request.contains(&format!("start_date={month}")), "{request}");
     assert!(request.contains("end_date="), "{request}");
 }
@@ -744,7 +744,7 @@ fn usage_json_prints_the_month_and_totals() {
     env.add_litellm("lite", &mock, "good-key", &[]);
     let out = env.ok(&["usage", "--json"]);
     let usage = json(&out);
-    assert_eq!(usage["start"], chrono::Utc::now().format("%Y-%m-01").to_string());
+    assert_eq!(usage["start"], jiff::Timestamp::now().strftime("%Y-%m-01").to_string());
     assert!(usage["end"].as_str().unwrap().ends_with("-01"));
     assert_eq!(
         usage["usage"],
@@ -1041,7 +1041,7 @@ fn prices_older_than_a_day_are_fetched_again() {
     env.ok(&["list-models"]);
     let path = cache_file(&env, "fw");
     let mut entry: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    entry["fetched_at"] = (chrono::Utc::now().timestamp() - 25 * 3600).into();
+    entry["fetched_at"] = (jiff::Timestamp::now().as_second() - 25 * 3600).into();
     std::fs::write(&path, entry.to_string()).unwrap();
     env.ok(&["list-models"]);
     assert_eq!(hits(&mock, "serverlessModels"), 2);
